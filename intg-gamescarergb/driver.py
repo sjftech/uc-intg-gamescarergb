@@ -1,11 +1,8 @@
 """
-Games Care RGB Switch integration driver for Unfolded Circle Remote 3.
+Games Care RGB Switch integration driver for Unfolded Circle Remotes.
 
 Exposes a media_player entity for switching between named inputs on a
 Games Care RGB Switch. Supports up to 4 boards (32 ports) via extension boards.
-
-API: GET http://{host}/ports?force={port_number}
-     Port 0 = Auto mode, Port 1-N = select that input.
 """
 
 import asyncio
@@ -15,370 +12,296 @@ import os
 from pathlib import Path
 from typing import Any
 
-import aiohttp
 import ucapi
+from gamescare import AUTO_PORT, GamesCareSwitch, SwitchError, normalise_host
 from ucapi.media_player import Attributes as MediaAttr
+from ucapi.media_player import Commands as MediaCommands
 from ucapi.media_player import Features as MediaFeatures
+from ucapi.media_player import Options as MediaOptions
 from ucapi.media_player import States as MediaStates
 
-_LOGGER = logging.getLogger(__name__)
-logging.basicConfig(level=logging.DEBUG)
+_LOG = logging.getLogger("driver")
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
-
-API_PORT_SELECT = "/ports"
 CONFIG_FILE = "gamescarergb_config.json"
 PORTS_PER_BOARD = 8
-AUTO_PORT = 0
-
-# ---------------------------------------------------------------------------
-# ucapi setup
-# ---------------------------------------------------------------------------
+MAX_EXTENSIONS = 3
 
 loop = asyncio.new_event_loop()
 api = ucapi.IntegrationAPI(loop)
 
-_devices: list[dict] = []
-_session: aiohttp.ClientSession | None = None
-_current_ports: dict[str, int] = {}
+# Entity ID -> saved settings, and entity ID -> live connection.
+_devices: dict[str, dict[str, Any]] = {}
+_switches: dict[str, GamesCareSwitch] = {}
+# What was entered on the first setup page, until the second is submitted.
+_pending_setup: dict[str, Any] = {}
 
 
 # ---------------------------------------------------------------------------
-# Config persistence
+# Config
 # ---------------------------------------------------------------------------
 
 def _config_path() -> Path:
-    config_home = os.environ.get("UC_CONFIG_HOME", str(Path.home()))
-    return Path(config_home) / CONFIG_FILE
+    return Path(os.environ.get("UC_CONFIG_HOME") or Path.home()) / CONFIG_FILE
 
 
-def _load_config() -> list[dict]:
-    path = _config_path()
-    if path.exists():
-        try:
-            with open(path) as f:
-                return json.load(f)
-        except Exception as e:
-            _LOGGER.error("Failed to load config: %s", e)
-    return []
-
-
-def _save_config(devices: list[dict]) -> None:
-    path = _config_path()
+def _load_config() -> list[dict[str, Any]]:
     try:
-        with open(path, "w") as f:
-            json.dump(devices, f, indent=2)
-        _LOGGER.debug("Config saved to %s", path)
-    except Exception as e:
-        _LOGGER.error("Failed to save config: %s", e)
+        devices = json.loads(_config_path().read_text(encoding="utf-8"))
+        return [d for d in devices if d["host"] and d["name"] and d["port_names"]]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        _LOG.error("Failed to load config: %s", e)
+        return []
+
+
+def _save_config(devices: list[dict[str, Any]]) -> None:
+    path = _config_path()
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(devices, indent=2), encoding="utf-8")
+    tmp.replace(path)
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Entities
 # ---------------------------------------------------------------------------
 
 def _device_id(host: str) -> str:
+    # Activities refer to this ID, so it must not change between versions.
     return f"gamescarergb_{host.replace('.', '_').replace('-', '_')}"
 
 
-def _default_port_names(total_ports: int) -> list[str]:
-    """port_names[0] = Auto, port_names[1..N] = Port 1..N"""
-    return ["Auto"] + [f"Port {i}" for i in range(1, total_ports + 1)]
+def _attributes(entity_id: str) -> dict[str, Any]:
+    port_names: list[str] = _devices[entity_id]["port_names"]
+    port = _switches[entity_id].port
+    if port is None:
+        state = MediaStates.UNKNOWN
+    else:
+        state = MediaStates.OFF if port == AUTO_PORT else MediaStates.ON
+    return {
+        MediaAttr.STATE: state,
+        MediaAttr.SOURCE: port_names[port] if port and port < len(port_names) else "",
+        MediaAttr.SOURCE_LIST: port_names[1:],
+    }
 
 
-async def _send_port_command(host: str, port: int) -> bool:
-    global _session
-    if _session is None or _session.closed:
-        _session = aiohttp.ClientSession()
-    url = f"http://{host}{API_PORT_SELECT}"
-    try:
-        async with asyncio.timeout(5):
-            resp = await _session.get(url, params={"force": port})
-            if resp.status == 200:
-                _LOGGER.debug("Switched %s to port %d", host, port)
-                return True
-            _LOGGER.error("Unexpected response from %s: %s", host, resp.status)
-            return False
-    except Exception as e:
-        _LOGGER.error("Failed to send port command to %s: %s", host, e)
-        return False
+def _publish(entity_id: str) -> None:
+    if entity_id not in _devices:
+        return
+    attributes = _attributes(entity_id)
+    # Only the configured list notifies the Remote.
+    for entities in (api.available_entities, api.configured_entities):
+        if entities.contains(entity_id):
+            entities.update_attributes(entity_id, attributes)
 
 
-async def _test_connection(host: str) -> bool:
-    return await _send_port_command(host, AUTO_PORT)
-
-
-# ---------------------------------------------------------------------------
-# Entity management
-# ---------------------------------------------------------------------------
-
-async def _cmd_handler(
-    entity: ucapi.media_player.MediaPlayer,
-    cmd_id: str,
-    params: dict[str, Any] | None,
-    websocket: Any,
-) -> ucapi.StatusCodes:
-    """Handle media player commands from the remote."""
-    device = next((d for d in _devices if _device_id(d["host"]) == entity.id), None)
-    if device is None:
-        _LOGGER.error("Command received for unknown entity: %s", entity.id)
-        return ucapi.StatusCodes.NOT_FOUND
-
-    host = device["host"]
-    entity_id = entity.id
-    port_names: list[str] = device["port_names"]
-    source_list = port_names[1:]
-    current_port = _current_ports.get(entity_id, AUTO_PORT)
-
-    if cmd_id == "on":
-        target = current_port if current_port > AUTO_PORT else 1
-        return await _apply_port(entity_id, host, target, port_names)
-
-    if cmd_id == "off":
-        return await _apply_port(entity_id, host, AUTO_PORT, port_names)
-
-    if cmd_id == "toggle":
-        target = AUTO_PORT if current_port > AUTO_PORT else 1
-        return await _apply_port(entity_id, host, target, port_names)
-
-    if cmd_id == "select_source":
-        source = params.get("source") if params else None
-        if source is None or source not in source_list:
-            _LOGGER.warning("Unknown source: %s", source)
-            return ucapi.StatusCodes.BAD_REQUEST
-        port = source_list.index(source) + 1
-        return await _apply_port(entity_id, host, port, port_names)
-
-    _LOGGER.warning("Unknown command: %s", cmd_id)
-    return ucapi.StatusCodes.BAD_REQUEST
-
-
-async def _apply_port(
-    entity_id: str, host: str, port: int, port_names: list[str]
-) -> ucapi.StatusCodes:
-    success = await _send_port_command(host, port)
-    if not success:
-        return ucapi.StatusCodes.SERVER_ERROR
-
-    _current_ports[entity_id] = port
-    source_list = port_names[1:]
-    current_source = port_names[port] if port > AUTO_PORT else ""
-    state = MediaStates.OFF if port == AUTO_PORT else MediaStates.ON
-
-    api.configured_entities.update_attributes(
-        entity_id,
-        {
-            MediaAttr.STATE: state,
-            MediaAttr.SOURCE: current_source,
-            MediaAttr.SOURCE_LIST: source_list,
-        },
-    )
-    return ucapi.StatusCodes.OK
-
-
-def _create_entity(device: dict) -> ucapi.media_player.MediaPlayer:
+def _add_device(device: dict[str, Any]) -> None:
+    """Add a switch, or replace the one with the same address."""
     entity_id = _device_id(device["host"])
-    port_names: list[str] = device["port_names"]
-    source_list = port_names[1:]
-    current_port = _current_ports.get(entity_id, AUTO_PORT)
-    state = MediaStates.OFF if current_port == AUTO_PORT else MediaStates.ON
-    current_source = port_names[current_port] if current_port > AUTO_PORT else ""
+    _devices[entity_id] = device
+    if entity_id not in _switches:
+        _switches[entity_id] = GamesCareSwitch(device["host"])
 
-    return ucapi.media_player.MediaPlayer(
+    port_count = len(device["port_names"]) - 1
+    entity = ucapi.MediaPlayer(
         entity_id,
         {"en": device["name"]},
-        [
-            MediaFeatures.ON_OFF,
-            MediaFeatures.TOGGLE,
-            MediaFeatures.SELECT_SOURCE,
-        ],
-        {
-            MediaAttr.STATE: state,
-            MediaAttr.SOURCE: current_source,
-            MediaAttr.SOURCE_LIST: source_list,
+        [MediaFeatures.ON_OFF, MediaFeatures.TOGGLE, MediaFeatures.SELECT_SOURCE],
+        _attributes(entity_id),
+        options={
+            MediaOptions.SIMPLE_COMMANDS: [
+                "AUTO", *(f"INPUT_{i}" for i in range(1, port_count + 1))
+            ]
         },
         cmd_handler=_cmd_handler,
     )
+    api.available_entities.remove(entity_id)
+    api.available_entities.add(entity)
+    if api.configured_entities.contains(entity_id):
+        api.configured_entities.update(entity, notify=False)
+    _publish(entity_id)
 
 
-def _register_entities() -> None:
-    for device in _devices:
-        entity = _create_entity(device)
-        if not api.available_entities.contains(entity.id):
-            api.available_entities.add(entity)
-            _LOGGER.info("Registered entity: %s (%s)", entity.id, device["name"])
+async def _refresh(entity_id: str) -> None:
+    """Read the real input from the switch, e.g. after its own buttons were used."""
+    switch = _switches.get(entity_id)
+    if switch is None:
+        return
+    try:
+        if await switch.read() is None:
+            _LOG.debug("%s doesn't report its input", switch.host)
+    except SwitchError as e:
+        # Keep the last known state. The next command finds out for itself.
+        _LOG.warning("Refresh: %s", e)
+    _publish(entity_id)
+
+
+def _target_port(
+    switch: GamesCareSwitch, port_names: list[str], cmd_id: str, params: dict[str, Any]
+) -> int | None:
+    """Port a command asks for, or None if it doesn't make sense."""
+    # The input used last, so that "on" doesn't always jump to port 1.
+    on_port = switch.port or switch.last_port or 1
+    if on_port >= len(port_names):
+        on_port = 1
+
+    match cmd_id:
+        case MediaCommands.ON:
+            return on_port
+        case MediaCommands.OFF | "AUTO":
+            return AUTO_PORT
+        case MediaCommands.TOGGLE:
+            return AUTO_PORT if switch.port else on_port
+        case MediaCommands.SELECT_SOURCE:
+            source = params.get("source")
+            return port_names.index(source, 1) if source in port_names[1:] else None
+    number = cmd_id.removeprefix("INPUT_")
+    if number != cmd_id and number.isdecimal() and 1 <= int(number) < len(port_names):
+        return int(number)
+    return None
+
+
+async def _cmd_handler(
+    entity: ucapi.MediaPlayer,
+    cmd_id: str,
+    params: dict[str, Any] | None,
+    **_: Any,
+) -> ucapi.StatusCodes:
+    """Handle all commands from the Remote."""
+    device = _devices.get(entity.id)
+    switch = _switches.get(entity.id)
+    if device is None or switch is None:
+        return ucapi.StatusCodes.NOT_FOUND
+
+    port = _target_port(switch, device["port_names"], cmd_id, params or {})
+    if port is None:
+        _LOG.warning("%s: unknown command %s %s", entity.id, cmd_id, params)
+        return ucapi.StatusCodes.BAD_REQUEST
+    try:
+        await switch.select(port)
+    except SwitchError as e:
+        _LOG.error("%s: %s", cmd_id, e)
+        return ucapi.StatusCodes.SERVICE_UNAVAILABLE
+    _publish(entity.id)
+    return ucapi.StatusCodes.OK
 
 
 # ---------------------------------------------------------------------------
-# UCR3 event handlers
+# Remote events
 # ---------------------------------------------------------------------------
+
+async def _refresh_all() -> None:
+    await asyncio.gather(*(_refresh(entity_id) for entity_id in list(_switches)))
+
 
 @api.listens_to(ucapi.Events.CONNECT)
-async def on_connect():
-    _LOGGER.info("Remote connected")
+async def on_connect() -> None:
     await api.set_device_state(ucapi.DeviceStates.CONNECTED)
-
-
-@api.listens_to(ucapi.Events.DISCONNECT)
-async def on_disconnect():
-    _LOGGER.info("Remote disconnected")
-
-
-@api.listens_to(ucapi.Events.ENTER_STANDBY)
-async def on_enter_standby():
-    _LOGGER.debug("Remote entering standby")
+    await _refresh_all()
 
 
 @api.listens_to(ucapi.Events.EXIT_STANDBY)
-async def on_exit_standby():
-    _LOGGER.debug("Remote exiting standby")
+async def on_exit_standby() -> None:
+    await _refresh_all()
 
 
 @api.listens_to(ucapi.Events.SUBSCRIBE_ENTITIES)
-async def on_subscribe_entities(entity_ids: list[str]):
-    _LOGGER.info("Subscribe entities: %s", entity_ids)
+async def on_subscribe_entities(entity_ids: list[str]) -> None:
     for entity_id in entity_ids:
-        device = next((d for d in _devices if _device_id(d["host"]) == entity_id), None)
-        if device is None:
-            continue
-        port_names = device["port_names"]
-        source_list = port_names[1:]
-        current_port = _current_ports.get(entity_id, AUTO_PORT)
-        state = MediaStates.OFF if current_port == AUTO_PORT else MediaStates.ON
-        current_source = port_names[current_port] if current_port > AUTO_PORT else ""
-        api.configured_entities.update_attributes(
-            entity_id,
-            {
-                MediaAttr.STATE: state,
-                MediaAttr.SOURCE: current_source,
-                MediaAttr.SOURCE_LIST: source_list,
-            },
-        )
-
-
-@api.listens_to(ucapi.Events.UNSUBSCRIBE_ENTITIES)
-async def on_unsubscribe_entities(entity_ids: list[str]):
-    _LOGGER.info("Unsubscribe entities: %s", entity_ids)
+        await _refresh(entity_id)
 
 
 # ---------------------------------------------------------------------------
-# Setup flow
+# Setup
 # ---------------------------------------------------------------------------
 
 async def driver_setup_handler(msg: ucapi.SetupDriver) -> ucapi.SetupAction:
     if isinstance(msg, ucapi.DriverSetupRequest):
-        return await _handle_setup_request(msg)
+        return await _handle_setup_request(msg.setup_data)
     if isinstance(msg, ucapi.UserDataResponse):
-        return await _handle_user_data(msg)
+        return await _handle_port_names(msg.input_values)
     return ucapi.SetupError()
 
 
-async def _handle_setup_request(msg: ucapi.DriverSetupRequest) -> ucapi.SetupAction:
-    host = msg.setup_data.get("host", "").strip()
-    host = host.removeprefix("https://").removeprefix("http://").strip("/")
-    name = msg.setup_data.get("name", "GC RGB Switch").strip() or "GC RGB Switch"
+def _suggested_names(
+    port_count: int, saved: list[str], on_switch: list[str], prefer_switch: bool
+) -> list[str]:
+    """Names to offer in setup. Inputs not named in one place use the other."""
+    first, second = (on_switch, saved) if prefer_switch else (saved, on_switch)
+    names = []
+    for i in range(port_count):
+        found = [source[i] for source in (first, second) if i < len(source) and source[i]]
+        names.append(found[0] if found else f"Port {i + 1}")
+    return names
 
+
+async def _handle_setup_request(data: dict[str, str]) -> ucapi.SetupAction:
+    host = normalise_host(data.get("host") or "")
+    if not host:
+        return ucapi.SetupError(ucapi.IntegrationSetupError.NOT_FOUND)
     try:
-        extensions = int(msg.setup_data.get("extensions", "0").strip())
-        extensions = max(0, min(3, extensions))
+        extensions = max(0, min(MAX_EXTENSIONS, int(data.get("extensions") or 0)))
     except ValueError:
         extensions = 0
 
-    if not host:
-        return ucapi.SetupError(ucapi.IntegrationSetupError.NOT_FOUND)
-
-    if not await _test_connection(host):
-        _LOGGER.error("Setup: could not connect to %s", host)
+    # Only reads, so running setup doesn't change the input.
+    switch = GamesCareSwitch(host)
+    try:
+        state = await switch.read()
+    except SwitchError as e:
+        _LOG.error("Setup: %s", e)
         return ucapi.SetupError(ucapi.IntegrationSetupError.CONNECTION_REFUSED)
+    finally:
+        await switch.close()
 
-    total_ports = PORTS_PER_BOARD * (extensions + 1)
+    port_count = PORTS_PER_BOARD * (extensions + 1)
+    existing = _devices.get(_device_id(host))
+    names = _suggested_names(
+        port_count,
+        saved=existing["port_names"][1:] if existing else [],
+        on_switch=state.titles if state else [],
+        prefer_switch=str(data.get("switch_names")).lower() == "true",
+    )
 
-    device_id = _device_id(host)
-    existing = next((d for d in _devices if d["id"] == device_id), None)
-    existing_names = existing["port_names"] if existing else _default_port_names(total_ports)
-
-    while len(existing_names) < total_ports + 1:
-        existing_names.append(f"Port {len(existing_names)}")
-    existing_names = existing_names[:total_ports + 1]
-
-    fields = [
-        {
-            "id": "_host",
-            "label": {"en": "Host (do not change)"},
-            "field": {"text": {"value": host}},
-        },
-        {
-            "id": "_name",
-            "label": {"en": "Device name (do not change)"},
-            "field": {"text": {"value": name}},
-        },
-        {
-            "id": "_extensions",
-            "label": {"en": "Extension boards (do not change)"},
-            "field": {"text": {"value": str(extensions)}},
-        },
-        {
-            "id": "port_0",
-            "label": {"en": "Auto / Off label"},
-            "field": {"text": {"value": existing_names[0]}},
-        },
-    ]
-
-    for i in range(1, total_ports + 1):
-        fields.append({
-            "id": f"port_{i}",
-            "label": {"en": f"Port {i} name"},
-            "field": {"text": {"value": existing_names[i]}},
-        })
-
+    _pending_setup.clear()
+    _pending_setup.update(
+        host=host,
+        name=(data.get("name") or "").strip() or "GC RGB Switch",
+        extensions=extensions,
+    )
     return ucapi.RequestUserInput(
-        {"en": f"Name your inputs ({total_ports} ports)"},
-        fields,
+        {"en": f"Name your inputs ({port_count} ports)"},
+        [
+            {
+                "id": f"port_{i}",
+                "label": {"en": f"Port {i} name"},
+                "field": {"text": {"value": name}},
+            }
+            for i, name in enumerate(names, 1)
+        ],
     )
 
 
-async def _handle_user_data(msg: ucapi.UserDataResponse) -> ucapi.SetupAction:
-    input_values = msg.input_values
+async def _handle_port_names(values: dict[str, str]) -> ucapi.SetupAction:
+    if not _pending_setup:
+        return ucapi.SetupError()
+    port_count = PORTS_PER_BOARD * (_pending_setup["extensions"] + 1)
+    port_names = ["Auto"]
+    for i in range(1, port_count + 1):
+        name = (values.get(f"port_{i}") or "").strip() or f"Port {i}"
+        # The Remote selects by name, so a repeated name would be unreachable.
+        port_names.append(f"{name} ({i})" if name in port_names[1:] else name)
 
-    host = input_values.get("_host", "").strip()
-    name = input_values.get("_name", "GC RGB Switch").strip() or "GC RGB Switch"
+    device = {"id": _device_id(_pending_setup["host"]), **_pending_setup, "port_names": port_names}
     try:
-        extensions = int(input_values.get("_extensions", "0").strip())
-    except ValueError:
-        extensions = 0
-
-    total_ports = PORTS_PER_BOARD * (extensions + 1)
-
-    port_names = []
-    for i in range(total_ports + 1):
-        key = f"port_{i}"
-        default = "Auto" if i == 0 else f"Port {i}"
-        port_names.append(input_values.get(key, default).strip() or default)
-
-    device_id = _device_id(host)
-    device = {
-        "id": device_id,
-        "host": host,
-        "name": name,
-        "extensions": extensions,
-        "port_names": port_names,
-    }
-
-    global _devices
-    _devices = [d for d in _devices if d["id"] != device_id]
-    _devices.append(device)
-    _save_config(_devices)
-
-    _current_ports[device_id] = AUTO_PORT
-
-    entity = _create_entity(device)
-    if api.available_entities.contains(entity.id):
-        api.available_entities.remove(entity.id)
-    api.available_entities.add(entity)
-
-    _LOGGER.info("Setup complete for %s (%s) with %d ports", host, name, total_ports)
+        _save_config([*(d for i, d in _devices.items() if i != device["id"]), device])
+    except OSError as e:
+        _LOG.error("Setup: failed to save config: %s", e)
+        return ucapi.SetupError()
+    _pending_setup.clear()
+    _add_device(device)
+    await _refresh(device["id"])
+    _LOG.info("Setup complete for %s with %d ports", device["host"], port_count)
     return ucapi.SetupComplete()
 
 
@@ -386,18 +309,18 @@ async def _handle_user_data(msg: ucapi.UserDataResponse) -> ucapi.SetupAction:
 # Entry point
 # ---------------------------------------------------------------------------
 
-async def main():
-    global _devices
-    _devices = _load_config()
-    _LOGGER.info("Loaded %d configured device(s)", len(_devices))
-
-    for device in _devices:
-        _current_ports[_device_id(device["host"])] = AUTO_PORT
-
-    _register_entities()
+async def main() -> None:
+    for device in _load_config():
+        _add_device(device)
+    _LOG.info("Loaded %d configured device(s)", len(_devices))
     await api.init("driver.json", driver_setup_handler)
 
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    logging.getLogger("ucapi").setLevel(logging.INFO)
     loop.run_until_complete(main())
     loop.run_forever()
